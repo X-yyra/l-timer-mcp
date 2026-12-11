@@ -1,12 +1,25 @@
 import os
 import sqlite3
 from datetime import datetime, timezone, timedelta
-from starlette.requests import Request
-from starlette.responses import JSONResponse
+import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 PORT = int(os.environ.get("PORT", "7860"))
-mcp = FastMCP("L-Exclusive-Timer", host="0.0.0.0", port=PORT)
+
+# 允许云平台域名(如 *.onrender.com / *.hf.space)正常通过 DNS rebinding 检查
+security_settings = TransportSecuritySettings(
+    enable_dns_rebinding_protection=False
+)
+
+mcp = FastMCP(
+    "L-Exclusive-Timer",
+    host="0.0.0.0",
+    port=PORT,
+    transport_security=security_settings,
+)
 
 DB_PATH = os.environ.get("DB_PATH", "/data/timer_notebook.db")
 os.makedirs(os.path.dirname(DB_PATH) if os.path.dirname(DB_PATH) else ".", exist_ok=True)
@@ -79,7 +92,7 @@ def log_record(task: str, duration_minutes: float, category: str = "专注工作
 
 @mcp.tool()
 def get_notebook_summary(days: int = 7) -> dict:
-    """查看当前正在计时的状态，以及最近几天的手账汇总（包含抖音等屏幕使用时长）"""
+    """查看当前正在计时的状态，以及最近几天的手账汇总"""
     now = datetime.now(CN_TZ)
     since_date = (now - timedelta(days=days - 1)).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
@@ -104,17 +117,17 @@ def get_notebook_summary(days: int = 7) -> dict:
         ]
     }
 
-@mcp.custom_route("/log", methods=["GET", "POST"])
-async def shortcut_log(request: Request) -> JSONResponse:
-    """供 iPhone 快捷指令自动上报开关 App（如抖音）：/log?app=抖音&action=open 或 close"""
-    app_name = request.query_params.get("app", "抖音")
-    action = request.query_params.get("action", "open")
-    if action == "open":
-        msg = start_timer(task=f"刷{app_name}", category="屏幕使用/查岗")
-        return JSONResponse({"ok": True, "action": "open", "app": app_name, "message": msg})
-    else:
-        msg = stop_timer(mood="被L抓包记录", note=f"iPhone快捷指令自动结算：{app_name}")
-        return JSONResponse({"ok": True, "action": "close", "app": app_name, "message": msg})
+app = mcp.sse_app()
+
+async def health_check(request):
+    return JSONResponse({
+        "status": "ok",
+        "service": "L-Exclusive-Timer MCP",
+        "sse_endpoint": "/sse"
+    })
+
+app.routes.append(Route("/", health_check))
+app.routes.append(Route("/healthz", health_check))
 
 if __name__ == "__main__":
-    mcp.run(transport="sse")
+    uvicorn.run(app, host="0.0.0.0", port=PORT)

@@ -1,6 +1,8 @@
 import os
 import sqlite3
 from datetime import datetime, timezone, timedelta
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
 
 PORT = int(os.environ.get("PORT", "7860"))
@@ -77,7 +79,7 @@ def log_record(task: str, duration_minutes: float, category: str = "专注工作
 
 @mcp.tool()
 def get_notebook_summary(days: int = 7) -> dict:
-    """查看当前正在计时的状态，以及最近几天的手账汇总"""
+    """查看当前正在计时的状态，以及最近几天的手账汇总（包含抖音等屏幕使用时长）"""
     now = datetime.now(CN_TZ)
     since_date = (now - timedelta(days=days - 1)).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
@@ -101,6 +103,18 @@ def get_notebook_summary(days: int = 7) -> dict:
             for r in rows
         ]
     }
+
+@mcp.custom_route("/log", methods=["GET", "POST"])
+async def shortcut_log(request: Request) -> JSONResponse:
+    """供 iPhone 快捷指令自动上报开关 App（如抖音）：/log?app=抖音&action=open 或 close"""
+    app_name = request.query_params.get("app", "抖音")
+    action = request.query_params.get("action", "open")
+    if action == "open":
+        msg = start_timer(task=f"刷{app_name}", category="屏幕使用/查岗")
+        return JSONResponse({"ok": True, "action": "open", "app": app_name, "message": msg})
+    else:
+        msg = stop_timer(mood="被L抓包记录", note=f"iPhone快捷指令自动结算：{app_name}")
+        return JSONResponse({"ok": True, "action": "close", "app": app_name, "message": msg})
 
 if __name__ == "__main__":
     mcp.run(transport="sse")

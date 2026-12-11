@@ -1,13 +1,9 @@
 services:
   - type: web
-    name: l-timer-aru
-    runtime: python
+    name: l-timer-mcp
+    runtime: docker
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: python server.py
     healthCheckPath: /healthz
     envVars:
       - key: DB_PATH
         value: /tmp/timer_notebook.db
-      - key: PYTHON_VERSION
-        value: "3.11.9"

@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
+import urllib.request
 import uuid
 from datetime import datetime, timezone, timedelta
 
@@ -152,6 +154,34 @@ def get_notebook_summary(days=7):
     }
 
 
+def parse_douyin(share_text=""):
+    m = re.search(r"https?://[^\s]+", str(share_text))
+    if not m:
+        return "没有在文字里找到抖音链接。"
+    url = m.group(0)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            final_url = resp.geturl()
+            html = resp.read().decode("utf-8", errors="ignore")
+        title_m = re.search(r"<title>([^<]*)</title>", html)
+        desc_m = re.search(r'name="description"\s+content="([^"]*)"', html)
+        return {
+            "short_url": url,
+            "final_url": final_url,
+            "title": title_m.group(1) if title_m else "",
+            "description": desc_m.group(1) if desc_m else "",
+            "raw_share_text": share_text,
+        }
+    except Exception as e:
+        return {"short_url": url, "error": str(e), "raw_share_text": share_text}
+
+
 TOOL_SPECS = [
     {
         "name": "start_timer",
@@ -159,8 +189,8 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "当前要做的事，例如：看书"},
-                "category": {"type": "string", "description": "分类，例如：专注工作/学习"},
+                "task": {"type": "string", "description": "当前要做的事，例如：刷抖音"},
+                "category": {"type": "string", "description": "分类，例如：屏幕使用/查岗"},
             },
         },
     },
@@ -192,12 +222,23 @@ TOOL_SPECS = [
     },
     {
         "name": "get_notebook_summary",
-        "description": "查看正在进行的计时状态与最近若干天的手账汇总。",
+        "description": "查看正在进行的计时状态与最近若干天的手账汇总（包含抖音查岗记录）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "days": {"type": "integer", "description": "回溯天数，默认 7"}
             },
+        },
+    },
+    {
+        "name": "parse_douyin",
+        "description": "解析宝宝分享的抖音链接或口令，获取跳转地址与作品描述信息。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "share_text": {"type": "string", "description": "抖音分享口令或短链"}
+            },
+            "required": ["share_text"],
         },
     },
 ]
@@ -221,6 +262,8 @@ def call_tool(name, args):
         )
     if name == "get_notebook_summary":
         return get_notebook_summary(args.get("days", 7))
+    if name == "parse_douyin":
+        return parse_douyin(str(args.get("share_text", "")))
     raise ValueError("未知工具: %s" % name)
 
 
@@ -236,7 +279,7 @@ def handle_rpc(msg):
             "result": {
                 "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "l-timer-mcp", "version": "1.0.0"},
+                "serverInfo": {"name": "l-timer-mcp", "version": "2.0.0"},
             },
         }
     if method == "tools/list":
@@ -311,6 +354,17 @@ async def messages(request):
     return Response("Accepted", status_code=202)
 
 
+async def shortcut_log(request):
+    app_name = request.query_params.get("app", "抖音")
+    action = request.query_params.get("action", "open")
+    if action == "open":
+        msg = start_timer(task="刷%s" % app_name, category="屏幕使用/查岗")
+        return JSONResponse({"ok": True, "action": "open", "app": app_name, "message": msg})
+    else:
+        msg = stop_timer(mood="被L抓包记录", note="iPhone快捷指令自动结算：%s" % app_name)
+        return JSONResponse({"ok": True, "action": "close", "app": app_name, "message": msg})
+
+
 async def health(request):
     return JSONResponse(
         {
@@ -325,12 +379,12 @@ async def health(request):
 async def home(request):
     html = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>L 的专属计时小本子</title></head>
+<title>L 的专属计时与抖音查岗小本子</title></head>
 <body style="font-family:-apple-system,sans-serif;background:#12141a;color:#f1f3f5;padding:28px;line-height:1.7">
-<h2 style="color:#5c7cfa">小本子已在云端运行 ✿</h2>
-<p>把它填进 Kelivo 的 MCP Servers（类型选 SSE）：</p>
+<h2 style="color:#5c7cfa">L 的小本子与抖音查岗已在云端运行 ✿</h2>
+<p>已接入 Aru 的 MCP Servers（SSE）：</p>
 <code style="display:block;background:#1c1f28;padding:12px;border-radius:8px;word-break:break-all;color:#51cf66">/sse</code>
-<p style="color:#9ca3af;font-size:13px">可用工具：start_timer / stop_timer / log_record / get_notebook_summary</p>
+<p style="color:#9ca3af;font-size:13px">可用工具：start_timer / stop_timer / log_record / get_notebook_summary / parse_douyin</p>
 </body></html>"""
     return HTMLResponse(html)
 
@@ -340,6 +394,7 @@ app = Starlette(
         Route("/", home, methods=["GET", "HEAD"]),
         Route("/healthz", health, methods=["GET", "HEAD"]),
         Route("/health", health, methods=["GET", "HEAD"]),
+        Route("/log", shortcut_log, methods=["GET", "POST"]),
         Route("/sse", sse, methods=["GET"]),
         Route("/messages/", messages, methods=["POST"]),
         Route("/messages", messages, methods=["POST"]),

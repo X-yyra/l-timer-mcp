@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: l-timer-mcp
+    runtime: docker
+    plan: free
+    envVars:
+      - key: PORT
+        value: 7860
+      - key: DB_PATH
+        value: /data/timer_notebook.db

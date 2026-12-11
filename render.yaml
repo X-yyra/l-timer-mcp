@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: l-timer-mcp
+    name: l-timer-aru
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt

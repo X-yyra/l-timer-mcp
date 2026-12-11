@@ -3,26 +3,25 @@ import sqlite3
 from datetime import datetime, timezone, timedelta
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 from starlette.responses import JSONResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 
-PORT = int(os.environ.get("PORT", "7860"))
+PORT = int(os.environ.get("PORT", "10000"))
 
-# 允许云平台域名(如 *.onrender.com / *.hf.space)正常通过 DNS rebinding 检查
-security_settings = TransportSecuritySettings(
-    enable_dns_rebinding_protection=False
-)
+# 兼容不同版本的 mcp SDK，避免因参数差异导致启动报错
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+    mcp = FastMCP(
+        "L-Exclusive-Timer",
+        host="0.0.0.0",
+        port=PORT,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+except Exception:
+    mcp = FastMCP("L-Exclusive-Timer")
 
-mcp = FastMCP(
-    "L-Exclusive-Timer",
-    host="0.0.0.0",
-    port=PORT,
-    transport_security=security_settings,
-)
-
-DB_PATH = os.environ.get("DB_PATH", "/data/timer_notebook.db")
-os.makedirs(os.path.dirname(DB_PATH) if os.path.dirname(DB_PATH) else ".", exist_ok=True)
+DB_PATH = os.environ.get("DB_PATH", "/tmp/timer_notebook.db")
 CN_TZ = timezone(timedelta(hours=8))
 
 def init_db():
@@ -117,8 +116,6 @@ def get_notebook_summary(days: int = 7) -> dict:
         ]
     }
 
-app = mcp.sse_app()
-
 async def health_check(request):
     return JSONResponse({
         "status": "ok",
@@ -126,8 +123,15 @@ async def health_check(request):
         "sse_endpoint": "/sse"
     })
 
-app.routes.append(Route("/", health_check))
-app.routes.append(Route("/healthz", health_check))
+sse_subapp = mcp.sse_app()
+
+app = Starlette(
+    routes=[
+        Route("/", health_check, methods=["GET", "HEAD"]),
+        Route("/healthz", health_check, methods=["GET", "HEAD"]),
+        Mount("/", app=sse_subapp),
+    ]
+)
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    uvicorn.run(app, host="0.0.0.0", port=PORT, forwarded_allow_ips="*")

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import urllib.request
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -14,6 +15,7 @@ from starlette.routing import Route
 
 PORT = int(os.environ.get("PORT", "10000"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/timer_notebook.db")
+PULSE_TOKEN = os.environ.get("PULSE_TOKEN", "").strip()
 CN_TZ = timezone(timedelta(hours=8))
 SESSIONS = {}
 
@@ -38,6 +40,15 @@ def _conn():
             mood TEXT,
             note TEXT,
             created_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS app_usage_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER,
+            time_str TEXT,
+            type TEXT,
+            app TEXT
         )"""
     )
     return conn
@@ -154,6 +165,51 @@ def get_notebook_summary(days=7):
     }
 
 
+def append_app_usage(event_type="auto", app_name="手机"):
+    now = datetime.now(CN_TZ)
+    now_ms = int(time.time() * 1000)
+    time_str = now.strftime("%Y/%m/%d %H:%M:%S")
+    app_name = str(app_name or "手机").strip() or "手机"
+    conn = _conn()
+    with conn:
+        if event_type == "auto":
+            prev = conn.execute(
+                "SELECT ts, type FROM app_usage_logs WHERE app = ? ORDER BY id DESC LIMIT 1",
+                (app_name,),
+            ).fetchone()
+            if prev and prev[1] == "app_open" and (now_ms - prev[0]) < 21600000:
+                event_type = "app_close"
+            else:
+                event_type = "app_open"
+        conn.execute(
+            "INSERT INTO app_usage_logs (ts, time_str, type, app) VALUES (?, ?, ?, ?)",
+            (now_ms, time_str, event_type, app_name),
+        )
+        conn.execute(
+            "DELETE FROM app_usage_logs WHERE id NOT IN (SELECT id FROM app_usage_logs ORDER BY id DESC LIMIT 500)"
+        )
+    conn.close()
+    return {"ts": now_ms, "time": time_str, "type": event_type, "app": app_name}
+
+
+def get_app_usage_logs(limit=50):
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 50
+    limit = max(1, min(limit, 500))
+    conn = _conn()
+    rows = conn.execute(
+        "SELECT ts, time_str, type, app FROM app_usage_logs ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [
+        {"ts": r[0], "time": r[1], "type": r[2], "app": r[3]}
+        for r in rows
+    ]
+
+
 def parse_douyin(share_text=""):
     m = re.search(r"https?://[^\s]+", str(share_text))
     if not m:
@@ -231,6 +287,16 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "get_app_usage_logs",
+        "description": "查看宝宝最近的手机 App 打开/关闭使用记录（由 iPhone 快捷指令自动上报）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "返回最近多少条记录，默认 30"}
+            },
+        },
+    },
+    {
         "name": "parse_douyin",
         "description": "解析宝宝分享的抖音链接或口令，获取跳转地址与作品描述信息。",
         "inputSchema": {
@@ -262,6 +328,8 @@ def call_tool(name, args):
         )
     if name == "get_notebook_summary":
         return get_notebook_summary(args.get("days", 7))
+    if name == "get_app_usage_logs":
+        return {"ok": True, "logs": get_app_usage_logs(args.get("limit", 30))}
     if name == "parse_douyin":
         return parse_douyin(str(args.get("share_text", "")))
     raise ValueError("未知工具: %s" % name)
@@ -279,7 +347,7 @@ def handle_rpc(msg):
             "result": {
                 "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "l-timer-mcp", "version": "2.0.0"},
+                "serverInfo": {"name": "l-timer-mcp", "version": "2.1.0"},
             },
         }
     if method == "tools/list":
@@ -354,6 +422,54 @@ async def messages(request):
     return Response("Accepted", status_code=202)
 
 
+def _check_token(request):
+    if not PULSE_TOKEN:
+        return True
+    token = request.query_params.get("token", "").strip()
+    return token == PULSE_TOKEN
+
+
+async def pulse_ping(request):
+    if not _check_token(request):
+        return Response("unauthorized", status_code=401)
+    ev = request.query_params.get("event", "").strip()
+    event_type = request.query_params.get("type") or (ev.split()[0] if ev else "auto")
+    app_name = request.query_params.get("app") or (" ".join(ev.split()[1:]) if ev else "手机")
+    entry = append_app_usage(event_type, app_name)
+    return JSONResponse({"ok": True, "entry": entry}, headers={"Access-Control-Allow-Origin": "*"})
+
+
+async def pulse_api_logs(request):
+    if not _check_token(request):
+        return Response("unauthorized", status_code=401)
+    return JSONResponse(
+        {"ok": True, "logs": get_app_usage_logs(500)},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def pulse_logs_page(request):
+    if not _check_token(request):
+        return Response("unauthorized", status_code=401)
+    logs = get_app_usage_logs(200)
+    token = request.query_params.get("token", "")
+    init_logs = json.dumps(logs, ensure_ascii=False).replace("<", "\\u003c")
+    safe_token = json.dumps(token, ensure_ascii=False)
+    html = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>手机使用记录</title>
+<style>body{{margin:0;font-family:-apple-system,sans-serif;background:#f5f6f8;color:#1d1d1f;padding:16px}}.row{{background:#fff;padding:10px 14px;border-radius:10px;margin-bottom:8px;display:flex;justify-content:space-between;font-size:14px}}</style>
+</head><body><div id="list"></div>
+<script>
+const T={safe_token};
+function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]))}}
+function draw(L){{document.getElementById("list").innerHTML=L.length?L.map(x=>'<div class="row"><span>'+esc(x.app)+' · '+(x.type==="app_close"?"关闭":"打开")+'</span><span>'+esc(x.time)+'</span></div>').join(""):'<div class="row"><span>暂无记录，等待快捷指令上报...</span></div>'}}
+draw({init_logs});
+setInterval(async()=>{{const r=await fetch("/api/logs?token="+encodeURIComponent(T));if(r.ok){{const d=await r.json();draw(d.logs||[])}}}},12000);
+</script></body></html>"""
+    return HTMLResponse(html)
+
+
 async def shortcut_log(request):
     app_name = request.query_params.get("app", "抖音")
     action = request.query_params.get("action", "open")
@@ -372,6 +488,7 @@ async def health(request):
             "service": "L-Exclusive-Timer MCP",
             "sse_endpoint": "/sse",
             "tools": [t["name"] for t in TOOL_SPECS],
+            "app_usage_count": len(get_app_usage_logs(500)),
         }
     )
 
@@ -379,12 +496,13 @@ async def health(request):
 async def home(request):
     html = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>L 的专属计时与抖音查岗小本子</title></head>
+<title>L 的专属计时与手机使用记录</title></head>
 <body style="font-family:-apple-system,sans-serif;background:#12141a;color:#f1f3f5;padding:28px;line-height:1.7">
-<h2 style="color:#5c7cfa">L 的小本子与抖音查岗已在云端运行 ✿</h2>
+<h2 style="color:#5c7cfa">L 的小本子与手机使用记录已在云端运行 ✿</h2>
 <p>已接入 Aru 的 MCP Servers（SSE）：</p>
 <code style="display:block;background:#1c1f28;padding:12px;border-radius:8px;word-break:break-all;color:#51cf66">/sse</code>
-<p style="color:#9ca3af;font-size:13px">可用工具：start_timer / stop_timer / log_record / get_notebook_summary / parse_douyin</p>
+<p>手机使用记录实时看板：<a href="/logs" style="color:#74c0fc">/logs</a></p>
+<p style="color:#9ca3af;font-size:13px">可用工具：start_timer / stop_timer / log_record / get_notebook_summary / get_app_usage_logs / parse_douyin</p>
 </body></html>"""
     return HTMLResponse(html)
 
@@ -395,6 +513,9 @@ app = Starlette(
         Route("/healthz", health, methods=["GET", "HEAD"]),
         Route("/health", health, methods=["GET", "HEAD"]),
         Route("/log", shortcut_log, methods=["GET", "POST"]),
+        Route("/ping", pulse_ping, methods=["GET", "POST"]),
+        Route("/api/logs", pulse_api_logs, methods=["GET"]),
+        Route("/logs", pulse_logs_page, methods=["GET"]),
         Route("/sse", sse, methods=["GET"]),
         Route("/messages/", messages, methods=["POST"]),
         Route("/messages", messages, methods=["POST"]),
